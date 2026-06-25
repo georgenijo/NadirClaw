@@ -1535,9 +1535,11 @@ async def chat_completions(
             _stream_prompt = prompt_text
 
             async def _true_stream_wrapper():
-                async for sse_event in _stream_with_fallback(
-                    selected_model, request, provider, _stream_analysis, request_id,
-                ):
+                _use_buffered = os.getenv("NADIRCLAW_BUFFERED_STREAM", "1").lower() not in ("0", "false", "no", "off")
+                _stream_gen = (
+                    _buffered_stream_via_nonstream if _use_buffered else _stream_with_fallback
+                )(selected_model, request, provider, _stream_analysis, request_id)
+                async for sse_event in _stream_gen:
                     yield sse_event
 
                 # After stream completes, log the request
@@ -2101,6 +2103,108 @@ async def _dispatch_model_stream(
     else:
         async for item in _stream_litellm(model, request, provider):
             yield item
+
+
+async def _buffered_stream_via_nonstream(
+    selected_model: str,
+    request: "ChatCompletionRequest",
+    provider: str | None,
+    analysis_info: Dict[str, Any],
+    request_id: str,
+):
+    """Reliability-first streaming: fetch a COMPLETE response via the
+    non-streaming fallback path, then re-emit it as OpenAI SSE chunks.
+
+    Some upstreams (notably the Cursor SDK behind composer/gpt) fail
+    intermittently *mid-stream* — once bytes have been sent to the client a
+    true-streaming proxy can't retry, so the caller gets a truncated
+    ``[Stream interrupted]`` body.  Buffering turns every such failure into a
+    *pre-content* failure that ``_call_with_fallback`` retries across the whole
+    chain, so the client only ever sees a complete answer (or a clean graceful
+    error).  Trades first-token latency for correctness — the right default for
+    agent / tool-calling traffic.  Opt out with NADIRCLAW_BUFFERED_STREAM=0.
+    """
+    created = int(time.time())
+    try:
+        response_data, used_model, updated_info = await _call_with_fallback(
+            selected_model, request, provider, analysis_info,
+        )
+    except HTTPException:
+        raise  # auth/validation — surface as-is
+    except Exception as e:  # chain exhausted
+        logger.error("Buffered stream: all models failed for %s: %s", selected_model, e)
+        err = {
+            "id": request_id, "object": "chat.completion.chunk", "created": created,
+            "model": selected_model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "\u26a0\ufe0f All configured models are currently unavailable. Please try again shortly."}, "finish_reason": None}],
+        }
+        yield {"data": json.dumps(err)}
+        fin = {
+            "id": request_id, "object": "chat.completion.chunk", "created": created,
+            "model": selected_model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        yield {"data": json.dumps(fin)}
+        yield {"data": "[DONE]"}
+        analysis_info["_stream_model"] = selected_model
+        analysis_info["_stream_usage"] = {"prompt_tokens": 0, "completion_tokens": 0}
+        analysis_info["_stream_error"] = str(e)
+        return
+
+    # Merge fallback metadata back into the caller's dict (read by the logger).
+    if isinstance(updated_info, dict):
+        for k, v in updated_info.items():
+            analysis_info[k] = v
+
+    content = response_data.get("content")
+    tool_calls = response_data.get("tool_calls")
+    reasoning = response_data.get("reasoning_content") or response_data.get("thinking")
+    finish_reason = response_data.get("finish_reason") or ("tool_calls" if tool_calls else "stop")
+    usage = {
+        "prompt_tokens": response_data.get("prompt_tokens", 0),
+        "completion_tokens": response_data.get("completion_tokens", 0),
+    }
+
+    def _chunk(delta, finish=None, usage_obj=None):
+        c = {
+            "id": request_id, "object": "chat.completion.chunk", "created": created,
+            "model": used_model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        if usage_obj is not None:
+            c["usage"] = usage_obj
+        return {"data": json.dumps(c)}
+
+    # 1) role (carry reasoning/thinking if the model emitted any)
+    first_delta = {"role": "assistant"}
+    if isinstance(reasoning, str) and reasoning:
+        first_delta["reasoning_content"] = reasoning
+    yield _chunk(first_delta)
+
+    # 2) content
+    if content:
+        yield _chunk({"content": content})
+
+    # 3) tool_calls (normalise: each delta tool_call needs an index)
+    if tool_calls:
+        norm = []
+        for idx, tc in enumerate(tool_calls):
+            tc = dict(tc)
+            tc.setdefault("index", idx)
+            tc.setdefault("type", "function")
+            norm.append(tc)
+        yield _chunk({"tool_calls": norm})
+
+    # 4) finish + usage, then DONE
+    yield _chunk({}, finish=finish_reason, usage_obj={
+        "prompt_tokens": usage["prompt_tokens"],
+        "completion_tokens": usage["completion_tokens"],
+        "total_tokens": usage["prompt_tokens"] + usage["completion_tokens"],
+    })
+    yield {"data": "[DONE]"}
+
+    analysis_info["_stream_model"] = used_model
+    analysis_info["_stream_usage"] = usage
 
 
 async def _stream_with_fallback(
