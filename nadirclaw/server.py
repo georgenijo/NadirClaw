@@ -32,13 +32,102 @@ from nadirclaw.settings import settings
 
 logger = logging.getLogger("nadirclaw")
 
+# Compiled once: redacts common secret/API-key shapes from logs.
+_API_KEY_PATTERN = re.compile(
+    r"(sk-[a-zA-Z0-9_-]{10,}|AIza[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{20,}"
+    r"|gho_[a-zA-Z0-9]{20,}|xox[bpars]-[a-zA-Z0-9-]{10,}"
+    r"|AKIA[0-9A-Z]{16})"
+)
+_BEARER_TOKEN_PATTERN = re.compile(
+    r"(?i)\b(authorization\s*:\s*bearer|bearer)\s+[a-z0-9._~+/=-]{12,}"
+)
+_SECRET_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|pwd)"
+    r"\s*[:=]\s*([^\s,;]{4,})"
+)
+_JWT_PATTERN = re.compile(r"\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b")
+_CONTROL_CHARS_PATTERN = re.compile(r"[\r\n\t]+")
+
+
+def _read_timeout_seconds(
+    name: str,
+    default: float,
+    *,
+    aliases: tuple[str, ...] = (),
+    minimum: float = 1.0,
+    maximum: float = 600.0,
+) -> float:
+    """Read a positive timeout from env, clamped to a sane range."""
+    for env_name in (name, *aliases):
+        raw = os.getenv(env_name)
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return max(minimum, min(value, maximum))
+    return default
+
+
+_LITELLM_REQUEST_TIMEOUT_SECONDS = _read_timeout_seconds(
+    "NADIRCLAW_LITELLM_TIMEOUT_SECONDS",
+    120.0,
+    aliases=("NADIRCLAW_LITELLM_TIMEOUT",),
+)
+_LITELLM_STREAM_READ_TIMEOUT_SECONDS = _read_timeout_seconds(
+    "NADIRCLAW_LITELLM_STREAM_READ_TIMEOUT_SECONDS",
+    45.0,
+    aliases=("NADIRCLAW_STREAM_READ_TIMEOUT_SECONDS",),
+    maximum=300.0,
+)
+
+
+def _redact_sensitive_text(value: Any, *, max_len: Optional[int] = None) -> str:
+    """Redact common secrets before text is copied to process logs."""
+    text = "" if value is None else str(value)
+    text = _API_KEY_PATTERN.sub("[REDACTED_KEY]", text)
+    text = _JWT_PATTERN.sub("[REDACTED_JWT]", text)
+    text = _BEARER_TOKEN_PATTERN.sub(lambda m: f"{m.group(1)} [REDACTED_TOKEN]", text)
+    text = _SECRET_ASSIGNMENT_PATTERN.sub(lambda m: f"{m.group(1)}=[REDACTED_SECRET]", text)
+    text = _CONTROL_CHARS_PATTERN.sub(" ", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    if max_len is not None and len(text) > max_len:
+        return text[:max_len].rstrip()
+    return text
+
+
+def _is_timeout_error(error: Exception) -> bool:
+    return isinstance(error, (asyncio.TimeoutError, TimeoutError)) or "timeout" in type(error).__name__.lower()
+
+
+def _public_error_message(error: Exception) -> str:
+    """Return a client/log-safe provider error summary."""
+    if isinstance(error, RateLimitExhausted):
+        return f"Rate limit exhausted for {error.model} (retry in {error.retry_after}s)"
+    if isinstance(error, HTTPException):
+        return f"HTTP {error.status_code} error"
+    if _is_timeout_error(error):
+        return "Provider request timed out."
+
+    name = type(error).__name__.lower()
+    raw = str(error).lower()
+    if "429" in raw or "rate" in raw or "quota" in raw or "resource_exhausted" in raw:
+        return "Provider rate limit or quota error."
+    if "auth" in name or "permission" in name or "unauthorized" in raw or "forbidden" in raw:
+        return "Provider authentication or authorization failed."
+    if "connection" in name or "connect" in raw or "network" in raw:
+        return "Provider connection failed."
+    return "Provider request failed."
+
 
 def _fallback_reason(model: str, error: Exception) -> Dict[str, str]:
     """Build a compact, log-safe fallback failure reason."""
     return {
         "model": model,
         "error_type": type(error).__name__,
-        "message": str(error)[:200].replace("\n", " "),
+        "message": _redact_sensitive_text(_public_error_message(error), max_len=200),
     }
 
 
@@ -84,6 +173,10 @@ class RateLimitExhausted(Exception):
         self.model = model
         self.retry_after = retry_after
         super().__init__(f"Rate limit exhausted for {model} (retry in {retry_after}s)")
+
+
+class ProviderTimeoutError(TimeoutError):
+    """Raised when an upstream provider exceeds a bounded timeout."""
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +302,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         request.method,
         request.url.path,
         exc.errors(),
-        body[:500].decode("utf-8", errors="replace"),
+        _redact_sensitive_text(body[:500].decode("utf-8", errors="replace"), max_len=500),
     )
     # Return sanitized error to client — no Pydantic internals
     safe_errors = []
@@ -287,12 +380,6 @@ class ClassifyBatchRequest(BaseModel):
 # Logging helper
 # ---------------------------------------------------------------------------
 
-# Compiled once: redacts common API-key shapes from logged system prompts.
-_API_KEY_PATTERN = re.compile(
-    r"(sk-[a-zA-Z0-9_-]{10,}|AIza[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{20,}"
-    r"|gho_[a-zA-Z0-9]{20,}|xox[bpars]-[a-zA-Z0-9-]{10,})"
-)
-
 _log_lock = Lock()
 _log_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nadirclaw-log")
 
@@ -335,7 +422,7 @@ def _log_request(entry: Dict[str, Any]) -> None:
     model = entry.get("selected_model", "?")
     conf = entry.get("confidence", 0)
     score = entry.get("complexity_score", 0)
-    prompt_preview = entry.get("prompt", "")[:80]
+    prompt_preview = _redact_sensitive_text(entry.get("prompt", ""), max_len=80)
     latency = entry.get("classifier_latency_ms", "?")
     total = entry.get("total_latency_ms", "?")
     logger.info(
@@ -361,7 +448,7 @@ def _extract_request_metadata(request: ChatCompletionRequest) -> Dict[str, Any]:
     system_text = " ".join(m.text_content() for m in system_msgs) if has_system else ""
 
     if settings.LOG_SYSTEM_PROMPTS and system_text:
-        sanitized_system_text = _API_KEY_PATTERN.sub("[REDACTED_KEY]", system_text)[:500]
+        sanitized_system_text = _redact_sensitive_text(system_text, max_len=500)
     else:
         sanitized_system_text = ""
 
@@ -423,7 +510,7 @@ async def startup():
             warmup()
             logger.info("Binary classifier warmed up (background)")
         except Exception as e:
-            logger.warning("Background warmup failed (will retry on first request): %s", e)
+            logger.warning("Background warmup failed (will retry on first request): %s", _public_error_message(e))
 
     threading.Thread(target=_background_warmup, daemon=True, name="classifier-warmup").start()
 
@@ -465,7 +552,7 @@ async def startup():
                     logger.warning("Credential:    %s → NOT CONFIGURED", provider)
 
     except Exception as e:
-        logger.warning("LiteLLM setup issue: %s", e)
+        logger.warning("LiteLLM setup issue: %s", _public_error_message(e))
 
     logger.info("Ready! Listening for requests...")
     logger.info("")
@@ -838,12 +925,12 @@ async def _call_gemini(
         if e.code in (400, 401, 403):
             from nadirclaw.credentials import get_credential_source
             cred_source = get_credential_source(provider or "google") or "unknown"
-            is_oauth = _is_oauth_token(api_key)
+            is_oauth = bool(api_key and _is_oauth_token(api_key))
             logger.error(
                 "Gemini auth error (%s) for model=%s: %s "
-                "[credential_source=%s, is_oauth=%s, token_prefix=%s]",
-                e.code, native_model, e,
-                cred_source, is_oauth, api_key[:8] + "...",
+                "[credential_source=%s, is_oauth=%s]",
+                e.code, native_model, _public_error_message(e),
+                cred_source, is_oauth,
             )
         # Non-429 client errors — re-raise
         raise
@@ -886,7 +973,7 @@ async def _call_gemini(
         # No candidates — check for prompt feedback (safety block)
         feedback = getattr(response, "prompt_feedback", None)
         if feedback:
-            logger.warning("Gemini blocked request: %s", feedback)
+            logger.warning("Gemini blocked request: %s", _redact_sensitive_text(feedback, max_len=200))
 
     if not content:
         # Try response.text as a fallback
@@ -1023,10 +1110,14 @@ async def _call_litellm(
                     )
                 if resp.status_code != 200:
                     error_detail = resp.text
-                    logger.error("Anthropic OAuth call failed (%s): %s", resp.status_code, error_detail)
+                    logger.error(
+                        "Anthropic OAuth call failed (%s): %s",
+                        resp.status_code,
+                        _redact_sensitive_text(error_detail, max_len=200),
+                    )
                     from litellm.exceptions import AuthenticationError as LiteLLMAuthError
                     raise LiteLLMAuthError(
-                        message=f"Anthropic OAuth error: {error_detail}",
+                        message=f"Anthropic OAuth error: HTTP {resp.status_code}",
                         model=model,
                         llm_provider="anthropic",
                     )
@@ -1071,15 +1162,27 @@ async def _call_litellm(
         call_kwargs["api_base"] = settings.OLLAMA_API_BASE
     elif settings.API_BASE and "api_base" not in call_kwargs:
         call_kwargs["api_base"] = settings.API_BASE
+    call_kwargs.setdefault("timeout", _LITELLM_REQUEST_TIMEOUT_SECONDS)
 
     logger.debug("Calling LiteLLM: model=%s (provider=%s)", litellm_model, provider)
     try:
-        response = await litellm.acompletion(**call_kwargs)
+        response = await asyncio.wait_for(
+            litellm.acompletion(**call_kwargs),
+            timeout=_LITELLM_REQUEST_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as e:
+        logger.warning(
+            "LiteLLM call timed out for model=%s after %.1fs",
+            litellm_model, _LITELLM_REQUEST_TIMEOUT_SECONDS,
+        )
+        raise ProviderTimeoutError(
+            f"LiteLLM request timed out after {_LITELLM_REQUEST_TIMEOUT_SECONDS:.1f}s"
+        ) from e
     except Exception as e:
         # Catch rate limit errors from any provider through LiteLLM
         err_str = str(e).lower()
         if "429" in err_str or "rate" in err_str or "quota" in err_str or "resource_exhausted" in err_str:
-            logger.warning("LiteLLM 429 rate limit for model=%s: %s", litellm_model, e)
+            logger.warning("LiteLLM 429 rate limit for model=%s: %s", litellm_model, _public_error_message(e))
             raise RateLimitExhausted(model=model, retry_after=60)
         raise
 
@@ -1732,12 +1835,12 @@ async def chat_completions(
         raise  # Re-raise FastAPI HTTP exceptions as-is
     except Exception as e:
         elapsed_ms = int((time.time() - start_time) * 1000)
-        logger.error("Completion error: %s", e, exc_info=True)
+        logger.error("Completion error: %s", _public_error_message(e))
         _log_request({
             "type": "completion",
             "request_id": request_id,
             "status": "error",
-            "error": str(e),
+            "error": _public_error_message(e),
             "total_latency_ms": elapsed_ms,
         })
         raise HTTPException(
@@ -1902,16 +2005,42 @@ async def _stream_litellm(
         call_kwargs["api_base"] = settings.OLLAMA_API_BASE
     elif settings.API_BASE and "api_base" not in call_kwargs:
         call_kwargs["api_base"] = settings.API_BASE
+    call_kwargs.setdefault("timeout", _LITELLM_REQUEST_TIMEOUT_SECONDS)
 
     try:
-        response = await litellm.acompletion(**call_kwargs)
+        response = await asyncio.wait_for(
+            litellm.acompletion(**call_kwargs),
+            timeout=_LITELLM_REQUEST_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as e:
+        raise ProviderTimeoutError(
+            f"LiteLLM stream setup timed out after {_LITELLM_REQUEST_TIMEOUT_SECONDS:.1f}s"
+        ) from e
     except Exception as e:
         err_str = str(e).lower()
         if "429" in err_str or "rate" in err_str or "quota" in err_str or "resource_exhausted" in err_str:
             raise RateLimitExhausted(model=model, retry_after=60)
         raise
 
-    async for chunk in response:
+    stream_iter = response.__aiter__()
+    while True:
+        try:
+            chunk = await asyncio.wait_for(
+                stream_iter.__anext__(),
+                timeout=_LITELLM_STREAM_READ_TIMEOUT_SECONDS,
+            )
+        except StopAsyncIteration:
+            break
+        except asyncio.TimeoutError as e:
+            close = getattr(response, "aclose", None)
+            if close:
+                close_result = close()
+                if asyncio.iscoroutine(close_result):
+                    await close_result
+            raise ProviderTimeoutError(
+                f"LiteLLM stream read timed out after {_LITELLM_STREAM_READ_TIMEOUT_SECONDS:.1f}s"
+            ) from e
+
         usage = None
         if hasattr(chunk, "usage") and chunk.usage:
             usage = {
@@ -2042,7 +2171,7 @@ async def _stream_gemini(
                     text_parts = [str(p.text) if getattr(p, "text", None) else "" for p in candidate.content.parts]
                     text = "".join(text_parts)
         except Exception as e:
-            logger.warning("Error parsing Gemini stream chunk text: %s", e)
+            logger.warning("Error parsing Gemini stream chunk text: %s", _public_error_message(e))
 
         if text:
             delta_dict["content"] = text
@@ -2074,7 +2203,7 @@ async def _stream_gemini(
                     elif "stop" in reason_str:
                         finish_reason = "stop"
         except Exception as e:
-            logger.warning("Error parsing Gemini stream finish_reason: %s", e)
+            logger.warning("Error parsing Gemini stream finish_reason: %s", _public_error_message(e))
 
         if delta_dict or finish_reason:
             yield delta_dict, usage, finish_reason
@@ -2132,7 +2261,8 @@ async def _buffered_stream_via_nonstream(
     except HTTPException:
         raise  # auth/validation — surface as-is
     except Exception as e:  # chain exhausted
-        logger.error("Buffered stream: all models failed for %s: %s", selected_model, e)
+        safe_error = _public_error_message(e)
+        logger.error("Buffered stream: all models failed for %s: %s", selected_model, safe_error)
         err = {
             "id": request_id, "object": "chat.completion.chunk", "created": created,
             "model": selected_model,
@@ -2148,7 +2278,7 @@ async def _buffered_stream_via_nonstream(
         yield {"data": "[DONE]"}
         analysis_info["_stream_model"] = selected_model
         analysis_info["_stream_usage"] = {"prompt_tokens": 0, "completion_tokens": 0}
-        analysis_info["_stream_error"] = str(e)
+        analysis_info["_stream_error"] = safe_error
         return
 
     # Merge fallback metadata back into the caller's dict (read by the logger).
@@ -2207,6 +2337,39 @@ async def _buffered_stream_via_nonstream(
     analysis_info["_stream_usage"] = usage
 
 
+def _merge_tool_call_deltas(
+    buffer: List[Dict[str, Any]], deltas: List[Dict[str, Any]]
+) -> None:
+    """Accumulate streamed tool-call fragments into complete tool calls.
+
+    Providers emit tool calls as a sequence of deltas keyed by ``index``: the
+    id/name arrive once and the JSON ``arguments`` stream in fragments. We merge
+    them in place so a complete, callable tool call can be emitted only after the
+    stream finishes (partial tool calls are never safe to send to a client).
+    """
+    for tc in deltas:
+        if not isinstance(tc, dict):
+            continue
+        idx = tc.get("index", 0) or 0
+        while len(buffer) <= idx:
+            buffer.append(
+                {"index": len(buffer), "id": None, "type": "function",
+                 "function": {"name": "", "arguments": ""}}
+            )
+        slot = buffer[idx]
+        if tc.get("id"):
+            slot["id"] = tc["id"]
+        if tc.get("type"):
+            slot["type"] = tc["type"]
+        fn = tc.get("function") or {}
+        if fn.get("name"):
+            slot["function"]["name"] = (slot["function"].get("name") or "") + fn["name"]
+        if fn.get("arguments"):
+            slot["function"]["arguments"] = (
+                slot["function"].get("arguments") or ""
+            ) + fn["arguments"]
+
+
 async def _stream_with_fallback(
     selected_model: str,
     request: "ChatCompletionRequest",
@@ -2244,12 +2407,28 @@ async def _stream_with_fallback(
 
         try:
             first_chunk = True
+            buffered_tool_calls: List[Dict[str, Any]] = []
             async for delta_dict, usage, finish_reason in _dispatch_model_stream(model, request, provider):
                 if usage:
                     accumulated_usage = usage
                 if finish_reason:
                     last_finish = finish_reason
 
+                if not delta_dict:
+                    continue
+
+                # Buffer tool-call fragments until the stream completes. A partial
+                # tool call is never safe to emit (a mid-stream failure would
+                # leave the client with a truncated, un-callable function call),
+                # so we accumulate them and flush a single complete tool-call
+                # chunk only on success.
+                tool_call_deltas = delta_dict.pop("tool_calls", None)
+                if tool_call_deltas:
+                    _merge_tool_call_deltas(buffered_tool_calls, tool_call_deltas)
+
+                # If this delta carried only tool-call fragments, keep buffering
+                # without marking content as started — a later pre-content error
+                # can still fall back to another model.
                 if not delta_dict:
                     continue
 
@@ -2267,6 +2446,25 @@ async def _stream_with_fallback(
                     "choices": [{"index": 0, "delta": delta_dict, "finish_reason": None}],
                 }
                 yield {"data": json.dumps(chunk)}
+
+            # Stream succeeded — flush the complete buffered tool calls (if any)
+            # as a single chunk before the finish chunk.
+            if buffered_tool_calls:
+                tool_delta: Dict[str, Any] = {"tool_calls": buffered_tool_calls}
+                if first_chunk:
+                    tool_delta["role"] = "assistant"
+                first_chunk = False
+                content_started = True
+                tool_chunk = {
+                    "id": request_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": tool_delta, "finish_reason": None}],
+                }
+                yield {"data": json.dumps(tool_chunk)}
+                if last_finish is None:
+                    last_finish = "tool_calls"
 
             # Stream completed — send finish chunk with usage
             finish_chunk = {
@@ -2302,7 +2500,8 @@ async def _stream_with_fallback(
 
             if content_started:
                 # Mid-stream failure — can't restart, notify client
-                logger.error("Mid-stream failure on %s: %s", model, e)
+                safe_error = _public_error_message(e)
+                logger.error("Mid-stream failure on %s: %s", model, safe_error)
                 error_chunk = {
                     "id": request_id,
                     "object": "chat.completion.chunk",
@@ -2320,13 +2519,19 @@ async def _stream_with_fallback(
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}],
+                    "error": {
+                        "message": "Provider stream interrupted mid-response.",
+                        "type": "provider_stream_error",
+                        "param": None,
+                        "code": "stream_interrupted",
+                    },
                 }
                 yield {"data": json.dumps(finish_chunk)}
                 yield {"data": "[DONE]"}
                 analysis_info["_stream_model"] = model
                 analysis_info["_stream_usage"] = accumulated_usage
-                analysis_info["_stream_error"] = str(e)
+                analysis_info["_stream_error"] = safe_error
                 _record_provider_failure(model, e)
                 return
 
@@ -2653,12 +2858,13 @@ async def anthropic_messages(
             try:
                 upstream = await client.post(_ANTHROPIC_UPSTREAM, headers=headers, json=body)
             except httpx.HTTPError as e:
+                safe_error = _public_error_message(e)
                 _record_messages_usage(
                     log_entry, upstream_model, 0, 0, status="error",
                     latency_ms=int((time.time() - start_time) * 1000),
-                    error=f"upstream_error: {e}",
+                    error=f"upstream_error: {safe_error}",
                 )
-                raise HTTPException(status_code=502, detail=f"upstream error: {e}")
+                raise HTTPException(status_code=502, detail=f"upstream error: {safe_error}")
 
             # Reconcile max_tokens against the routed model's output ceiling (#73):
             # on a "max_tokens: N > M" 400, clamp to M and retry once.
@@ -2670,18 +2876,19 @@ async def anthropic_messages(
                     try:
                         upstream = await client.post(_ANTHROPIC_UPSTREAM, headers=headers, json=body)
                     except httpx.HTTPError as e:
+                        safe_error = _public_error_message(e)
                         _record_messages_usage(
                             log_entry, upstream_model, 0, 0, status="error",
                             latency_ms=int((time.time() - start_time) * 1000),
-                            clamped=True, error=f"upstream_error: {e}",
+                            clamped=True, error=f"upstream_error: {safe_error}",
                         )
-                        raise HTTPException(status_code=502, detail=f"upstream error: {e}")
+                        raise HTTPException(status_code=502, detail=f"upstream error: {safe_error}")
 
         if upstream.status_code != 200:
             _record_messages_usage(
                 log_entry, upstream_model, 0, 0, status="error",
                 latency_ms=int((time.time() - start_time) * 1000), clamped=clamped,
-                error=f"upstream_status_{upstream.status_code}: {upstream.text[:500]}",
+                error=f"upstream_status_{upstream.status_code}",
             )
             resp = Response(
                 content=upstream.content,
@@ -2730,9 +2937,9 @@ async def anthropic_messages(
                         _record_messages_usage(
                             log_entry, upstream_model, 0, 0, status="error",
                             latency_ms=int((time.time() - start_time) * 1000), clamped=clamped,
-                            error=f"upstream_stream_status_{upstream.status_code}: {err_text[:500]}",
+                            error=f"upstream_stream_status_{upstream.status_code}",
                         )
-                        yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'upstream_error', 'message': err_text[:500]}})}\n\n".encode()
+                        yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'upstream_error', 'message': f'Upstream provider returned HTTP {upstream.status_code}'}})}\n\n".encode()
                         return
                     async for chunk in upstream.aiter_bytes():
                         if not chunk:
@@ -2802,7 +3009,7 @@ async def anthropic_count_tokens(
         try:
             upstream = await client.post(_ANTHROPIC_COUNT_TOKENS_UPSTREAM, headers=headers, json=body)
         except httpx.HTTPError as e:
-            raise HTTPException(status_code=502, detail=f"upstream error: {e}")
+            raise HTTPException(status_code=502, detail=f"upstream error: {_public_error_message(e)}")
 
     return Response(
         content=upstream.content,
